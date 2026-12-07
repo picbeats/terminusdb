@@ -24,6 +24,7 @@
               get_document_uri_by_type/3,
               get_schema_document_uri_by_type/3,
               same_document_content/3,
+              document_set_field/3,
               delete_document/2,
               delete_document/3,
               delete_documents_bulk/2,
@@ -3809,6 +3810,18 @@ stored_subdocument_elaboration(Transaction, Id, Elaborated) :-
     get_document(Transaction, Id, Stored, Options),
     database_prefixes(Transaction, Prefixes),
     once(infer_type(Transaction, Prefixes, Stored, _Type, success(Elaborated))).
+
+%% document_set_field(+Transaction, +Document, +Field) is semidet.
+%
+%  Field of Document holds an unordered collection according to the schema.
+document_set_field(Transaction, Document, Field) :-
+    get_dict('@type', Document, Type),
+    database_prefixes(Transaction, Prefixes),
+    prefix_expand_schema(Type, Prefixes, Class),
+    prefix_expand_schema(Field, Prefixes, Predicate),
+    class_predicate_type(Transaction, Class, Predicate, Descriptor),
+    memberchk(Descriptor, [set(_), cardinality(_, _, _)]),
+    !.
 
 %% same_document_content(+Transaction, +Left, +Right) is semidet.
 %

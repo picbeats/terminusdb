@@ -2790,6 +2790,10 @@ paths:
                 "keep":
                   type: object
                   example: { "@id" : true, "_id" : true }
+                "patch_set":
+                  type: boolean
+                  default: false
+                  description: "Describe changes to Set and Cardinality fields with `PatchSet`. Needs a data version, because the schema decides which fields are unordered."
       responses:
         200:
           description: "Successful Diff"
@@ -2885,6 +2889,19 @@ paths:
           - `ForceValue` sets a field without a check.
           - A `@delete` document with properties must match the stored document. Set order and the ids of `Random`-keyed subdocuments are ignored. A `@delete` that holds only `@id`, or `@id` and `@type`, is unconditional.
           - The `TerminusDB-Data-Version` request header rejects the patch with 400 when the branch has moved.
+
+          **PatchSet** changes members of a Set or Cardinality field independently of their order:
+          ```json
+          {"@id": "Order/1", "lines": {"@op": "PatchSet",
+            "@patch": [{"@id": "Order/1/lines/Line/A", "qty": {"@op": "SwapValue", "@before": 1, "@after": 2}}],
+            "@delete": [{"@type": "Line", "sku": "B", "qty": 5}],
+            "@insert": [{"@type": "Line", "sku": "C", "qty": 3}]}}
+          ```
+          Each of the three lists is optional. A `@delete` member is a value, a subdocument that
+          must match the stored one, or an `@id` that deletes without a content check. Deleting
+          an absent member or inserting a present one is a conflict, unless `match_final_state`
+          is true. A subdocument that `@delete` describes without its `@id` must always be present. `PatchSet`
+          on a List or Array returns 400. Request it from the diff endpoint with `patch_set`.
 
           **Collections**: an element of a Set of subdocuments can be patched by its `@id`
           alone. List and Array operations are positional. A `SwapList` with an empty `@before`

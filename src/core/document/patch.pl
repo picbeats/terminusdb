@@ -22,6 +22,7 @@
 :- use_module(library(option)).
 
 :- use_module(core(query/jsonld)).
+:- use_module(core(document/json), [document_set_field/3]).
 
 %
 % simple_patch(+Diff,+JSON,-Success_or_Conflict,+Options) is det.
@@ -33,6 +34,8 @@
 %
 % * match_final_state(Bool): whether we ignore the described read
 %   state in the event of a matching final state (idempotence)
+% * set_fields(in_schema(Transaction)): accept PatchSet only on fields the
+%   schema declares unordered. Request JSON can not produce this term.
 %
 simple_patch(Diff,JSON_In,Maybe_JSON_Out,Options) :-
     is_dict(JSON_In),
@@ -75,7 +78,7 @@ patch_value_with_op(Op, Diff, Found, Result, Options) :-
     ).
 
 absent_collection_as_empty(Op, null, []) :-
-    memberchk(Op, ['CopyList', 'SwapList', 'PatchList']),
+    memberchk(Op, ['CopyList', 'SwapList', 'PatchList', 'PatchSet']),
     !.
 absent_collection_as_empty(_Op, Found, Found).
 
@@ -107,7 +110,32 @@ check_patch_operation(Operation) :-
                   patch_operation_fields(Op, Fields)),
               error(invalid_patch_operation(Operation, "unknown operation"), _)),
     forall(member(Field-Type, Fields),
-           check_patch_operation_field(Operation, Field, Type)).
+           check_patch_operation_field(Operation, Field, Type)),
+    (   Op = 'PatchSet'
+    ->  check_patch_set(Operation)
+    ;   true
+    ).
+
+check_patch_set(Operation) :-
+    dict_pairs(Operation, _, Pairs),
+    exclude(['@op'-_]>>true, Pairs, Field_Pairs),
+    do_or_die(Field_Pairs \= [],
+              error(invalid_patch_operation(Operation, "PatchSet needs @patch, @delete or @insert"), _)),
+    forall(member(Field-_, Field_Pairs),
+           (   patch_set_field(Field, Type)
+           ->  check_patch_operation_field(Operation, Field, Type)
+           ;   format(string(Unknown), "unknown field ~w", [Field]),
+               throw(error(invalid_patch_operation(Operation, Unknown), _))
+           )),
+    forall(member(Patch, Operation.get('@patch', [])),
+           do_or_die((   is_dict(Patch),
+                         \+ diff_op(Patch, _),
+                         get_dict('@id', Patch, _)),
+                     error(invalid_patch_operation(Operation, "every @patch member needs an @id"), _))).
+
+patch_set_field('@patch', patches).
+patch_set_field('@delete', list).
+patch_set_field('@insert', list).
 
 check_patch_operation_field(Operation, Field, Type) :-
     (   get_dict(Field, Operation, Value)
@@ -143,6 +171,7 @@ patch_operation_fields('KeepList', []).
 patch_operation_fields('CopyList', ['@to'-count, '@rest'-operation]).
 patch_operation_fields('SwapList', ['@before'-list, '@after'-list, '@rest'-operation]).
 patch_operation_fields('PatchList', ['@patch'-patches, '@rest'-operation]).
+patch_operation_fields('PatchSet', []).
 patch_operation_fields('KeepTable', []).
 patch_operation_fields('CopyTable', ['@to_row'-count, '@to_column'-count|Quadrants]) :-
     patch_table_quadrants(Quadrants).
@@ -190,7 +219,8 @@ subdocument_ids(List) :-
 % or reorder other subdocuments do not move a patch onto the wrong element.
 simple_patch_list_by_id(Diff,List_In,Result,Options) :-
     maplist({Diff,Options}/[Element,Patched]>>
-            (   get_dict('@id', Element, Id),
+            (   is_dict(Element),
+                get_dict('@id', Element, Id),
                 member(Patch, Diff),
                 get_dict('@id', Patch, Patch_Id),
                 values_equal(Patch_Id, Id)
@@ -205,6 +235,7 @@ simple_patch_list_by_id(Diff,List_In,Result,Options) :-
             (   member(Patch, Diff),
                 get_dict('@id', Patch, Id),
                 \+ (   member(Element, List_In),
+                       is_dict(Element),
                        get_dict('@id', Element, Element_Id),
                        values_equal(Element_Id, Id)),
                 \+ no_op_patch(Patch)
@@ -602,6 +633,29 @@ simple_op_diff_value('PatchList', Diff, Original, Final, Options) :-
     simple_op_diff_value(Op,Rest,Original_Suffix,Final_Suffix,Options),
     append_results(Final_Prefix,Final_Suffix,Final).
 simple_op_diff_value('KeepList', _Diff, Same, success(Same), _Options).
+simple_op_diff_value('PatchSet', Diff, Members, Result, Options) :-
+    is_list(Members),
+    patch_set_members(Diff, '@patch', Patches),
+    patch_set_members(Diff, '@delete', Deletes),
+    patch_set_members(Diff, '@insert', Inserts),
+    delete_set_members(Deletes, Members, Remaining, Delete_Conflicts, Options),
+    simple_patch_list_by_id(Patches, Remaining, Patched, Options),
+    (   Patched = success(Kept)
+    ->  Patch_Conflicts = []
+    ;   Patched = conflict(Positional_Conflicts),
+        Kept = Remaining,
+        exclude(==(null), Positional_Conflicts, Patch_Conflicts)
+    ),
+    insert_set_members(Inserts, Kept, Added, Insert_Conflicts, Options),
+    exclude([_-[]]>>true,
+            ['@patch'-Patch_Conflicts, '@delete'-Delete_Conflicts, '@insert'-Insert_Conflicts],
+            Conflicts),
+    (   Conflicts = []
+    ->  append(Kept, Added, Final),
+        Result = success(Final)
+    ;   dict_create(Conflict, json, ['@op'-'PatchSetConflict'|Conflicts]),
+        Result = conflict(Conflict)
+    ).
 simple_op_diff_value('CopyTable', Diff, Original, Final, Options) :-
     get_dict('@to_row', Diff, To_Row),
     get_dict('@to_column', Diff, To_Column),
@@ -696,6 +750,68 @@ simple_op_diff_value('ModifyTable', Diff, Original, Result, Options) :-
                            })
     ).
 simple_op_diff_value('KeepTable', _Diff, Same, success(Same), _Options).
+
+patch_set_members(Diff, Field, Members) :-
+    (   get_dict(Field, Diff, Members)
+    ->  true
+    ;   Members = []
+    ).
+
+delete_set_members([], Members, Members, [], _Options).
+delete_set_members([Delete|Deletes], Members, Remaining, Conflicts, Options) :-
+    (   select(Member, Members, Others),
+        delete_names_member(Delete, Member, Options)
+    ->  Next = Others,
+        Conflicts = Rest
+    ;   Next = Members,
+        (   option(match_final_state(true), Options),
+            member_already_deleted(Delete, Members)
+        ->  Conflicts = Rest
+        ;   Conflicts = [json{ '@op' : 'Conflict', '@expected' : Delete, '@found' : null }|Rest]
+        )
+    ),
+    delete_set_members(Deletes, Next, Remaining, Rest, Options).
+
+delete_names_member(Delete, Member, Options) :-
+    values_equal_with_options(Member, Delete, Options),
+    !.
+delete_names_member(Delete, Member, Options) :-
+    is_dict(Member),
+    get_dict('@id', Member, Member_Id),
+    (   is_dict(Delete)
+    ->  get_dict('@id', Delete, Id),
+        dict_keys(Delete, Keys),
+        subtract(Keys, ['@id', '@type'], [])
+    ;   Id = Delete
+    ),
+    values_equal_with_options(Member_Id, Id, Options).
+
+% Content without an @id can not tell a deleted member from an edited one.
+member_already_deleted(Delete, _Members) :-
+    \+ is_dict(Delete),
+    !.
+member_already_deleted(Delete, Members) :-
+    get_dict('@id', Delete, Id),
+    \+ (   member(Member, Members),
+           is_dict(Member),
+           get_dict('@id', Member, Member_Id),
+           values_equal(Member_Id, Id)).
+
+insert_set_members([], _Members, [], [], _Options).
+insert_set_members([Insert|Inserts], Members, Added, Conflicts, Options) :-
+    (   member(Member, Members),
+        values_equal_with_options(Member, Insert, Options)
+    ->  Added = Added_Rest,
+        Next = Members,
+        (   option(match_final_state(true), Options)
+        ->  Conflicts = Rest
+        ;   Conflicts = [json{ '@op' : 'Conflict', '@expected' : null, '@found' : Member }|Rest]
+        )
+    ;   Added = [Insert|Added_Rest],
+        Next = [Insert|Members],
+        Conflicts = Rest
+    ),
+    insert_set_members(Inserts, Next, Added_Rest, Rest, Options).
 
 empty_row(N, Row) :-
     length(Row, N),
@@ -802,7 +918,8 @@ simple_patch_key_value(Key,JSON,Diff,Result,Options) :-
         simple_patch_list(Key_Diff,V,Value,Options),
         Result = Key-Value
     ;   diff_op(Key_Diff,Op)
-    ->  get_dict_or_null(Key,JSON,V),
+    ->  check_operation_fits_field(Op,Key_Diff,Key,JSON,Options),
+        get_dict_or_null(Key,JSON,V),
         patch_value_with_op(Op,Key_Diff,V,Value,Options),
         Result = Key-Value
     ;   get_dict_or_null(Key,JSON,V),
@@ -812,6 +929,13 @@ simple_patch_key_value(Key,JSON,Diff,Result,Options) :-
 simple_patch_key_value(Key,JSON,_Diff,Key-success(Value),_Options) :-
     % This is an implicit copy instruction
     get_dict(Key,JSON,Value).
+
+check_operation_fits_field('PatchSet', Diff, Key, JSON, Options) :-
+    option(set_fields(in_schema(Transaction)), Options),
+    !,
+    do_or_die(document_set_field(Transaction, JSON, Key),
+              error(invalid_patch_operation(Diff, "PatchSet applies only to a Set field"), _)).
+check_operation_fits_field(_Op, _Diff, _Key, _JSON, _Options).
 
 %%% List util
 nth_list_prefix_suffix(0,List,[],List) :-

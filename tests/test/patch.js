@@ -583,6 +583,8 @@ describe('patch', function () {
             steps: { '@type': 'List', '@class': 'xsd:string' },
             slots: { '@type': 'Array', '@class': 'xsd:string' },
             lines: { '@type': 'Set', '@class': 'Line' },
+            codes: { '@type': 'Cardinality', '@class': 'xsd:string', '@min_cardinality': 0, '@max_cardinality': 2 },
+            places: { '@type': 'Set', '@class': 'Geo' },
           },
         ],
       })
@@ -747,6 +749,151 @@ describe('patch', function () {
       const r2 = await send([{ '@id': id, lines: swapList([lines[0]], []) }], strict)
       expect(r2.status).to.equal(200)
       expect((await read(id)).lines).to.deep.equal([lines[1]])
+    })
+
+    describe('PatchSet', function () {
+      const patchSet = (fields) => ({ '@op': 'PatchSet', ...fields })
+      const quantities = async (id) => Object.fromEntries(((await read(id)).lines || []).map((l) => [l.sku, l.qty]))
+
+      it('adds and removes scalar members without depending on order', async function () {
+        const { code, id } = await insertOrder({ tags: ['b', 'd'] })
+        await document.replace(agent, { instance: order(code, { tags: ['a', 'b', 'd'] }) })
+        const r = await send([{ '@id': id, tags: patchSet({ '@delete': ['b'], '@insert': ['e'] }) }], strict)
+        expect(r.status).to.equal(200)
+        expect((await read(id)).tags).to.have.members(['a', 'd', 'e'])
+      })
+
+      it('patches, deletes and inserts subdocuments in one operation', async function () {
+        const { id } = await insertOrder({ lines: [line('A', 1), line('B', 5), line('D', 4)] })
+        const r = await send([{
+          '@id': id,
+          lines: patchSet({
+            '@patch': [{ '@id': `${id}/lines/Line/A`, qty: swap(1, 2) }],
+            '@delete': [line('B', 5)],
+            '@insert': [line('C', 3)],
+          }),
+        }], strict)
+        expect(r.status).to.equal(200)
+        expect(await quantities(id)).to.deep.equal({ A: 2, C: 3, D: 4 })
+      })
+
+      it('reports every stale member and changes nothing', async function () {
+        const { id } = await insertOrder({ tags: ['a'], lines: [line('A', 1), line('B', 5)] })
+        const r = await send([{
+          '@id': id,
+          tags: patchSet({ '@delete': ['missing'], '@insert': ['a'] }),
+          lines: patchSet({
+            '@patch': [{ '@id': `${id}/lines/Line/A`, qty: swap(9, 2) }],
+            '@delete': [line('B', 6)],
+          }),
+        }], strict)
+        const [conflict] = expectConflict(r)
+        expect(conflict.tags).to.have.all.keys('@op', '@delete', '@insert')
+        expect(conflict.lines).to.have.all.keys('@op', '@patch', '@delete')
+        expect(await quantities(id)).to.deep.equal({ A: 1, B: 5 })
+      })
+
+      it('can be repeated with match_final_state', async function () {
+        const { id } = await insertOrder({ tags: ['a'], lines: [line('A', 1)] })
+        const lineId = `${id}/lines/Line/A`
+        const patch = [{
+          '@id': id,
+          tags: patchSet({ '@delete': ['a'], '@insert': ['b'] }),
+          lines: patchSet({ '@delete': [{ '@id': lineId, ...line('A', 1) }], '@insert': [line('B', 2)] }),
+        }]
+        expect((await send(patch)).status).to.equal(200)
+        expect((await send(patch)).status).to.equal(200)
+        expect((await read(id)).tags).to.deep.equal(['b'])
+        expect(await quantities(id)).to.deep.equal({ B: 2 })
+      })
+
+      it('does not mistake an edited member for a deleted one', async function () {
+        const { id } = await insertOrder({ lines: [line('A', 2)] })
+        expectConflict(await send([{ '@id': id, lines: patchSet({ '@delete': [line('A', 1)] }) }]))
+        expectConflict(await send([{ '@id': id, lines: patchSet({ '@delete': [{ '@id': `${id}/lines/Line/A`, ...line('A', 1) }] }) }]))
+      })
+
+      it('deletes a member by @id without a content check', async function () {
+        const { id } = await insertOrder({ lines: [line('A', 1), line('B', 2)] })
+        const deletes = [`${id}/lines/Line/A`, { '@id': `${id}/lines/Line/B` }]
+        expect((await send([{ '@id': id, lines: patchSet({ '@delete': deletes }) }], strict)).status).to.equal(200)
+        expect(await quantities(id)).to.deep.equal({})
+      })
+
+      it('rejects an insert whose key belongs to another member', async function () {
+        const { id } = await insertOrder({ lines: [line('A', 1)] })
+        const r = await send([{ '@id': id, lines: patchSet({ '@insert': [line('A', 2)] }) }])
+        expect(r.status).to.equal(400)
+        expect(await quantities(id)).to.deep.equal({ A: 1 })
+      })
+
+      it('adds to an absent Set', async function () {
+        const { id } = await insertOrder()
+        expect((await send([{ '@id': id, lines: patchSet({ '@insert': [line('A', 1)] }) }], strict)).status).to.equal(200)
+        expect(await quantities(id)).to.deep.equal({ A: 1 })
+      })
+
+      it('changes a Cardinality field within its bounds', async function () {
+        const { id } = await insertOrder({ codes: ['a', 'b'] })
+        expect((await send([{ '@id': id, codes: patchSet({ '@delete': ['a'], '@insert': ['c'] }) }], strict)).status).to.equal(200)
+        expect((await read(id)).codes).to.have.members(['b', 'c'])
+        expect((await send([{ '@id': id, codes: patchSet({ '@insert': ['d'] }) }], strict)).status).to.equal(400)
+      })
+
+      it('keeps the ids of untouched Random-keyed members', async function () {
+        const geo = (lat) => ({ '@type': 'Geo', lat })
+        const { id } = await insertOrder({ places: [geo(1), geo(2), geo(3)] })
+        const places = (await read(id)).places
+        const at = (lat) => places.find((p) => p.lat === lat)
+        const r = await send([{
+          '@id': id,
+          places: patchSet({ '@patch': [{ '@id': at(1)['@id'], lat: swap(1, 10) }], '@delete': [geo(2)], '@insert': [geo(4)] }),
+        }], strict)
+        expect(r.status).to.equal(200)
+        const after = (await read(id)).places
+        expect(after.map((p) => p.lat)).to.have.members([10, 3, 4])
+        expect(after.find((p) => p.lat === 10)['@id']).to.equal(at(1)['@id'])
+        expect(after.find((p) => p.lat === 3)['@id']).to.equal(at(3)['@id'])
+      })
+
+      it('rejects ordered fields and malformed operations', async function () {
+        const { id } = await insertOrder({ tags: ['a'], steps: ['a'], slots: ['a'], status: 'open' })
+        const insert = patchSet({ '@insert': ['b'] })
+        const invalid = [
+          { steps: insert },
+          { slots: insert },
+          { status: insert },
+          { tags: patchSet({}) },
+          { tags: patchSet({ '@insert': 'b' }) },
+          { tags: patchSet({ '@remove': ['a'] }) },
+          { lines: patchSet({ '@patch': [{ qty: swap(1, 2) }] }) },
+        ]
+        for (const fields of invalid) {
+          expectFailure(await send([{ '@id': id, ...fields }]), 'api:InvalidPatchOperation')
+        }
+      })
+
+      it('round-trips a diff that opts in to PatchSet', async function () {
+        const original = { tags: ['a', 'b'], lines: [line('A', 1), line('B', 2), line('D', 4)] }
+        const { code, id, version } = await insertOrder(original)
+        const changed = { tags: ['b', 'c'], lines: [line('A', 7), line('D', 4), line('C', 3)] }
+        const r1 = await document.replace(agent, { instance: order(code, changed) })
+        const versions = { before_data_version: version, after_data_version: r1.header['terminusdb-data-version'] }
+
+        const plain = await agent.post(api.path.versionDiff(agent)).send(versions)
+        expect(JSON.stringify(plain.body)).to.not.include('PatchSet')
+
+        const diff = await agent.post(api.path.versionDiff(agent)).send({ ...versions, patch_set: true })
+        expect(diff.status).to.equal(200)
+        expect(diff.body).to.have.lengthOf(1)
+        expect(diff.body[0].tags).to.deep.equal({ '@op': 'PatchSet', '@delete': ['a'], '@insert': ['c'] })
+        expect(diff.body[0].lines['@patch']).to.deep.equal([{ '@id': `${id}/lines/Line/A`, qty: swap(1, 7) }])
+
+        await document.replace(agent, { instance: order(code, { ...original, tags: ['0', ...original.tags] }) })
+        expect((await send(diff.body, strict)).status).to.equal(200)
+        expect((await read(id)).tags).to.have.members(['0', 'b', 'c'])
+        expect(await quantities(id)).to.deep.equal({ A: 7, C: 3, D: 4 })
+      })
     })
   })
 })

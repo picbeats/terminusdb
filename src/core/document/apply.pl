@@ -211,8 +211,9 @@ apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Capt
     get_dict(prefixes, Context, Prefixes),
     normalize_diff(Prefixes, Diff, Normalized_Diff),
     resolve_refs_in_diff(Captures_In, Normalized_Diff, Resolved_Diff),
-    put_dict(options{prefixes:Prefixes}, Options, Options_With_Prefixes),
-    simple_patch(Resolved_Diff,JSON_In,Result,Options_With_Prefixes),
+    query_default_collection(Context, Transaction),
+    put_dict(options{prefixes:Prefixes, set_fields:in_schema(Transaction)}, Options, Patch_Options),
+    simple_patch(Resolved_Diff,JSON_In,Result,Patch_Options),
     (   Result = success(JSON_Out)
     ->  apply_replace_document(Context, JSON_In, JSON_Out, Captures_In, Ids, Captures_Out),
         Conflict = null

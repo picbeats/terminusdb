@@ -228,8 +228,9 @@ api_diff_id(System_DB, Auth, Path, Before_Version, After_Version, Doc_Id, Diff, 
     coerce_to_commit(Branch_Descriptor, After_Version, After_Commit_Id),
 
     (   document_from_commit(Branch_Descriptor, Before_Commit_Id, Doc_Id, Before, _, [], Map, Options)
-    ->  (   document_from_commit(Branch_Descriptor, After_Commit_Id, Doc_Id, After, _, Map, _, Options)
-        ->  do_or_die(simple_diff(Before,After,Diff,Options),
+    ->  (   document_from_commit(Branch_Descriptor, After_Commit_Id, Doc_Id, After, Transaction, Map, _, Options)
+        ->  set_diff_options(Options, Transaction, Diff_Options),
+            do_or_die(simple_diff(Before,After,Diff,Diff_Options),
                       error(unable_to_diff_document(Doc_Id), _))
         ;   Diff = json{ '@op' : "Delete",
                          '@delete' : Before }
@@ -247,8 +248,16 @@ api_diff_id_document(System_DB, Auth, Path, Before_Version, After_Document, Doc_
     document_from_commit(Branch_Descriptor, Before_Commit_Id, Doc_Id, Before, Transaction, [], _, Options),
 
     normalize_document(Transaction, After_Document, Normal_Document),
-    do_or_die(simple_diff(Before,Normal_Document,Diff,Options),
+    set_diff_options(Options, Transaction, Diff_Options),
+    do_or_die(simple_diff(Before,Normal_Document,Diff,Diff_Options),
               error(unable_to_diff_document(Doc_Id), _)).
+
+% PatchSet is opt-in because existing clients do not know the operation.
+set_diff_options(Options, Transaction, Diff_Options) :-
+    (   option(patch_set(true), Options)
+    ->  merge_options(_{set_fields:in_schema(Transaction)}, Options, Diff_Options)
+    ;   Diff_Options = Options
+    ).
 
 commits_changed_id(Branch_Descriptor, Before_Commit_Id, After_Commit_Id, Changed) :-
     commits_changed_id(Branch_Descriptor, Before_Commit_Id, After_Commit_Id, Changed, options{}).
@@ -302,6 +311,7 @@ document_diffs_from_transactions(Branch_Descriptor, Before_Commit_Id,
                                  Options) :-
     option(start(Start), Options),
     option(count(Count), Options),
+    set_diff_options(Options, After_Transaction, Diff_Options),
     limit(
         Count,
         offset(
@@ -309,7 +319,7 @@ document_diffs_from_transactions(Branch_Descriptor, Before_Commit_Id,
             (   commits_changed_id(Branch_Descriptor, Before_Commit_Id, After_Commit_Id, Doc_Id),
                 (   get_diff_document(Before_Transaction, Doc_Id, Before, Doc_Options)
                 ->  (   get_diff_document(After_Transaction, Doc_Id, After, Doc_Options)
-                    ->  do_or_die(simple_diff(Before,After,Diff0,Options),
+                    ->  do_or_die(simple_diff(Before,After,Diff0,Diff_Options),
                                   error(unable_to_diff_document(Doc_Id),
                                         _)),
                         (   option(inject_subdocument_ids(true), Options)
