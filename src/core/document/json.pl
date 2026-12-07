@@ -23,6 +23,7 @@
               get_document_by_type/3,
               get_document_uri_by_type/3,
               get_schema_document_uri_by_type/3,
+              same_document_content/3,
               delete_document/2,
               delete_document/3,
               delete_documents_bulk/2,
@@ -3808,6 +3809,20 @@ stored_subdocument_elaboration(Transaction, Id, Elaborated) :-
     get_document(Transaction, Id, Stored, Options),
     database_prefixes(Transaction, Prefixes),
     once(infer_type(Transaction, Prefixes, Stored, _Type, success(Elaborated))).
+
+%% same_document_content(+Transaction, +Left, +Right) is semidet.
+%
+%  Compares documents by schema meaning: Set members are unordered and
+%  Random-keyed subdocument ids are not content.
+same_document_content(Transaction, Left, Right) :-
+    document_canonical_content(Transaction, Left, Left_Canonical),
+    document_canonical_content(Transaction, Right, Right_Canonical),
+    Left_Canonical = Right_Canonical.
+
+document_canonical_content(Transaction, Document, Canonical) :-
+    database_prefixes(Transaction, Prefixes),
+    once(infer_type(Transaction, Prefixes, Document, _Type, success(Elaborated))),
+    canonical_elaborated_content(Transaction, Elaborated, Canonical).
 
 canonical_elaborated_content(Transaction, Elaborated, Canonical) :-
     canonical_elaborated_value(Transaction, Elaborated, Canonical).

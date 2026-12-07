@@ -45,7 +45,7 @@
                api_generate_document_ids_by_type/5,
                api_get_documents_by_query/6]).
 :- use_module(core(api/api_jsonschema)).
-:- use_module(core(api/api_patch), [api_patch_resource/7,
+:- use_module(core(api/api_patch), [api_patch_resource/10,
                                    api_merge_squash_commit/7]).
 :- use_module(core(api/api_log), [api_log/5]).
 :- use_module(core(api/api_reset), [api_reset/4]).
@@ -1636,11 +1636,12 @@ write_action(Auth, System_DB, "delete", Path, Graph_Type, Requested,
     Result = _{'_text':"delete committed",
                data_version:Data_Version,
                ids:Ids}.
-write_action(Auth, System_DB, "patch", Path, _Graph_Type, _Requested,
+write_action(Auth, System_DB, "patch", Path, _Graph_Type, Requested,
              _Author, _Message, Commit_Info, Args, Result) :-
     !,
     required_arg(Args, patch, Patch, write),
     api_patch:api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info,
+                                 Requested, _New_Data_Version, _Meta_Data,
                                  Ids0, []),
     mcp_read_transaction(Auth, System_DB, Path, instance, _{},
                          Transaction, Data_Version),

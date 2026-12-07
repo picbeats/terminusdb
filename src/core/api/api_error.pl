@@ -14,6 +14,7 @@
 :- use_module(library(lists)).
 :- use_module(library(yall)).
 :- use_module(library(plunit)).
+:- use_module(core(document/patch), [strip_wire_hints/2]).
 :- use_module(library(prolog_stack), [get_prolog_backtrace/2, print_prolog_backtrace/2]).
 
 :- discontiguous generic_exception_jsonld/2.
@@ -1857,6 +1858,24 @@ api_error_jsonld_(patch,error(patch_conflicts(Conflicts), _), JSON) :-
              'api:message' : Msg,
              'api:error' : _{ '@type' : "api:PatchConflict",
                               'api:conflicts' : Conflicts }
+            }.
+api_error_jsonld_(patch,error(invalid_patch_operation(Operation, Reason), _), JSON) :-
+    format(string(Msg), "The patch contains an invalid operation: ~s", [Reason]),
+    strip_wire_hints(Operation, Plain_Operation),
+    JSON = _{'@type' : 'api:PatchErrorResponse',
+             'api:status' : "api:failure",
+             'api:message' : Msg,
+             'api:error' : _{ '@type' : "api:InvalidPatchOperation",
+                              'api:operation' : Plain_Operation,
+                              'api:reason' : Reason }
+            }.
+api_error_jsonld_(patch,error(no_id_in_patch(Entry), _), JSON) :-
+    strip_wire_hints(Entry, Plain_Entry),
+    JSON = _{'@type' : 'api:PatchErrorResponse',
+             'api:status' : "api:failure",
+             'api:message' : "Updates and deletes in a patch must name a document with @id",
+             'api:error' : _{ '@type' : "api:NoIdInPatch",
+                              'api:operation' : Plain_Entry }
             }.
 api_error_jsonld_(patch, Error, JSON) :-
     api_document_error_jsonld(patch, Error, JSON).

@@ -1,5 +1,7 @@
 :- module('document/patch',
           [   simple_patch/4,
+              check_patch_operations/1,
+              values_equal/2,
               diff_with_subdocument_ids/3,
               diff_op/2,
               get_dict_or_null/3,
@@ -12,6 +14,7 @@
 :- use_module(library(apply)).
 :- use_module(library(dicts)).
 :- use_module(library(lists)).
+:- use_module(library(pairs)).
 :- use_module(library(when)).
 :- use_module(library(yall)).
 :- use_module(library(plunit)).
@@ -33,6 +36,8 @@
 %
 simple_patch(Diff,JSON_In,Maybe_JSON_Out,Options) :-
     is_dict(JSON_In),
+    is_dict(Diff),
+    \+ diff_op(Diff, _),
     !,
     dict_keys(JSON_In,Doc_Keys),
     dict_keys(Diff,Diff_Keys),
@@ -46,12 +51,110 @@ simple_patch(Diff,Before,After,Options) :-
 simple_patch(Diff,Before,After,Options) :-
     diff_op(Diff,Op),
     !,
-    (   simple_op_diff_value(Op, Diff, Before, After, Options)
-    ->  true
-    ;   unaligned_patch_conflict(Diff, Before, After)
+    patch_value_with_op(Op, Diff, Before, After, Options).
+simple_patch(Diff,Found,Result,_Options) :-
+    is_dict(Diff),
+    !,
+    (   no_op_patch(Diff)
+    ->  Result = success(Found)
+    ;   unaligned_patch_conflict(Diff, Found, Result)
     ).
-simple_patch(Before,Original,Final,Options) :-
-    check_before_after(Original,Before,Original,Final,Options).
+simple_patch(Guard,Found,Result,Options) :-
+    % match_final_state must not apply: a guard's final state is whatever it finds.
+    (   values_equal_with_options(Found, Guard, Options)
+    ->  Result = success(Found)
+    ;   conflict_json(Guard, Found, Found, Options, Conflict),
+        Result = conflict(Conflict)
+    ).
+
+patch_value_with_op(Op, Diff, Found, Result, Options) :-
+    absent_collection_as_empty(Op, Found, Target),
+    (   simple_op_diff_value(Op, Diff, Target, Result, Options)
+    ->  true
+    ;   unaligned_patch_conflict(Diff, Found, Result)
+    ).
+
+absent_collection_as_empty(Op, null, []) :-
+    memberchk(Op, ['CopyList', 'SwapList', 'PatchList']),
+    !.
+absent_collection_as_empty(_Op, Found, Found).
+
+%% check_patch_operations(+Patch) is det.
+%
+%  Throws invalid_patch_operation(Operation, Reason) for an operation that
+%  can not be applied to any document.
+check_patch_operations(Patch) :-
+    is_list(Patch),
+    !,
+    maplist(check_patch_operations, Patch).
+check_patch_operations(Patch) :-
+    is_dict(Patch),
+    get_dict('@op', Patch, _),
+    !,
+    check_patch_operation(Patch).
+check_patch_operations(Patch) :-
+    is_dict(Patch),
+    !,
+    dict_pairs(Patch, _, Pairs),
+    pairs_values(Pairs, Values),
+    maplist(check_patch_operations, Values).
+check_patch_operations(_Value).
+
+check_patch_operation(Operation) :-
+    get_dict('@op', Operation, Name),
+    do_or_die((   (atom(Name) ; string(Name)),
+                  atom_string(Op, Name),
+                  patch_operation_fields(Op, Fields)),
+              error(invalid_patch_operation(Operation, "unknown operation"), _)),
+    forall(member(Field-Type, Fields),
+           check_patch_operation_field(Operation, Field, Type)).
+
+check_patch_operation_field(Operation, Field, Type) :-
+    (   get_dict(Field, Operation, Value)
+    ->  true
+    ;   format(string(Missing), "missing field ~w", [Field]),
+        throw(error(invalid_patch_operation(Operation, Missing), _))
+    ),
+    (   patch_operation_field_type(Type, Value)
+    ->  true
+    ;   format(string(Mistyped), "field ~w must be a ~w", [Field, Type]),
+        throw(error(invalid_patch_operation(Operation, Mistyped), _))
+    ),
+    (   memberchk(Type, [operation, patches])
+    ->  check_patch_operations(Value)
+    ;   true
+    ).
+
+patch_operation_field_type(value, _).
+patch_operation_field_type(list, Value) :-
+    is_list(Value).
+patch_operation_field_type(patches, Value) :-
+    is_list(Value).
+patch_operation_field_type(count, Value) :-
+    integer(Value),
+    Value >= 0.
+patch_operation_field_type(operation, Value) :-
+    is_dict(Value),
+    get_dict('@op', Value, _).
+
+patch_operation_fields('SwapValue', ['@before'-value, '@after'-value]).
+patch_operation_fields('ForceValue', ['@after'-value]).
+patch_operation_fields('KeepList', []).
+patch_operation_fields('CopyList', ['@to'-count, '@rest'-operation]).
+patch_operation_fields('SwapList', ['@before'-list, '@after'-list, '@rest'-operation]).
+patch_operation_fields('PatchList', ['@patch'-patches, '@rest'-operation]).
+patch_operation_fields('KeepTable', []).
+patch_operation_fields('CopyTable', ['@to_row'-count, '@to_column'-count|Quadrants]) :-
+    patch_table_quadrants(Quadrants).
+patch_operation_fields('SwapTable', ['@before'-list, '@after'-list|Quadrants]) :-
+    patch_table_quadrants(Quadrants).
+patch_operation_fields('PatchTable', ['@top_left'-patches|Quadrants]) :-
+    patch_table_quadrants(Quadrants).
+patch_operation_fields('ModifyTable', [dimensions-value, copies-list, moves-list,
+                                       inserts-list, deletes-list]).
+
+patch_table_quadrants(['@bottom_left'-operation, '@top_right'-operation,
+                       '@bottom_right'-operation]).
 
 simple_patch_list(Diff,List_In,Result,Options) :-
     is_list(List_In),
@@ -89,7 +192,8 @@ simple_patch_list_by_id(Diff,List_In,Result,Options) :-
     maplist({Diff,Options}/[Element,Patched]>>
             (   get_dict('@id', Element, Id),
                 member(Patch, Diff),
-                get_dict('@id', Patch, Id)
+                get_dict('@id', Patch, Patch_Id),
+                values_equal(Patch_Id, Id)
             ->  simple_patch(Patch,Element,Patched,Options)
             ;   Patched = success(Element)
             ),
@@ -101,7 +205,8 @@ simple_patch_list_by_id(Diff,List_In,Result,Options) :-
             (   member(Patch, Diff),
                 get_dict('@id', Patch, Id),
                 \+ (   member(Element, List_In),
-                       get_dict('@id', Element, Id)),
+                       get_dict('@id', Element, Element_Id),
+                       values_equal(Element_Id, Id)),
                 \+ no_op_patch(Patch)
             ),
             Deleted_Edits),
@@ -247,6 +352,8 @@ strip_wire_hints(X, Y) :-
     ;   Y = X
     ).
 
+:- meta_predicate structures_equal(2, +, +).
+
 values_equal(V1, V2) :-
     strip_typed_literal(V1, W1),
     strip_typed_literal(V2, W2),
@@ -258,18 +365,51 @@ values_equal_(V1, V2) :-
     !,
     V1 =:= V2.
 values_equal_(V1, V2) :-
-    (   is_dict(V1)
-    ;   is_dict(V2)
-    ;   is_list(V1)
-    ;   is_list(V2)
-    ),
+    structured_value(V1, V2),
     !,
-    V1 = V2.
+    structures_equal(values_equal, V1, V2).
 values_equal_(V1, V2) :-
     % Convert both to atoms for comparison
     (   atom(V1) -> A1 = V1 ; atom_string(A1, V1)),
     (   atom(V2) -> A2 = V2 ; atom_string(A2, V2)),
     A1 = A2.
+
+structured_value(V1, V2) :-
+    (   is_dict(V1)
+    ;   is_dict(V2)
+    ;   is_list(V1)
+    ;   is_list(V2)
+    ),
+    !.
+
+structures_equal(Equal, V1, V2) :-
+    is_list(V1),
+    !,
+    is_list(V2),
+    maplist(Equal, V1, V2).
+structures_equal(Equal, V1, V2) :-
+    is_dict(V1),
+    is_dict(V2),
+    comparable_pairs(V1, V2, Pairs1),
+    comparable_pairs(V2, V1, Pairs2),
+    pairs_keys_values(Pairs1, Keys, Values1),
+    pairs_keys_values(Pairs2, Keys, Values2),
+    maplist(Equal, Values1, Values2).
+
+% A subdocument written without its generated @id still names the same content.
+comparable_pairs(Dict, Other, Pairs) :-
+    (   get_dict('@id', Dict, _),
+        \+ get_dict('@id', Other, _)
+    ->  del_dict('@id', Dict, _, Comparable)
+    ;   Comparable = Dict
+    ),
+    dict_pairs(Comparable, _, Pairs).
+
+values_equal_with_options(V1, V2, Options) :-
+    (   option(prefixes(Prefixes), Options)
+    ->  values_equal(V1, V2, Prefixes)
+    ;   values_equal(V1, V2)
+    ).
 
 %
 % values_equal(+Value1, +Value2, +Prefixes) is semidet.
@@ -284,13 +424,13 @@ values_equal(V1, V2, Prefixes) :-
     strip_typed_literal(V2, W2),
     values_equal_(W1, W2, Prefixes).
 
+values_equal_(V1, V2, Prefixes) :-
+    structured_value(V1, V2),
+    !,
+    structures_equal({Prefixes}/[E1,E2]>>values_equal(E1, E2, Prefixes), V1, V2).
 values_equal_(V1, V2, _Prefixes) :-
     (   number(V1)
     ;   number(V2)
-    ;   is_dict(V1)
-    ;   is_dict(V2)
-    ;   is_list(V1)
-    ;   is_list(V2)
     ),
     !,
     values_equal(V1, V2).
@@ -372,9 +512,16 @@ check_before_after_list(Original,Before,After,Final,Options) :-
     check_before_after_list_(Original,Before,After,Result,Options),
     promote_list_conflict(Result,Final).
 
-check_before_after_list_(Original, Original, [], [], _Options) :-
+check_before_after_list_([], [], Final, Final, _Options) :-
     !.
-check_before_after_list_([], [], Final, Final, _Options).
+check_before_after_list_([Original|Original_List], [Before|Before_List], [], Final, Options) :-
+    !,
+    (   values_equal_with_options(Original, Before, Options)
+    ->  Final = Final_List
+    ;   conflict_json(Before, Original, null, Options, Conflict),
+        Final = [conflict(Conflict)|Final_List]
+    ),
+    check_before_after_list_(Original_List, Before_List, [], Final_List, Options).
 check_before_after_list_([Original|Original_List],
                         [Before|Before_List],
                         [After|After_List],
@@ -656,7 +803,7 @@ simple_patch_key_value(Key,JSON,Diff,Result,Options) :-
         Result = Key-Value
     ;   diff_op(Key_Diff,Op)
     ->  get_dict_or_null(Key,JSON,V),
-        simple_op_diff_value(Op,Key_Diff,V,Value,Options),
+        patch_value_with_op(Op,Key_Diff,V,Value,Options),
         Result = Key-Value
     ;   get_dict_or_null(Key,JSON,V),
         simple_patch(Key_Diff,V,Value,Options),

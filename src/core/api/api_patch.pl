@@ -1,5 +1,6 @@
 :- module(api_patch, [
               api_patch_resource/7,
+              api_patch_resource/10,
               api_patch/6,
               api_diff/6,
               api_diff_id/8,
@@ -19,6 +20,7 @@
 :- use_module(core(query)).
 :- use_module(core(transaction)).
 :- use_module(core(api/api_document), [
+                  call_catch_document_mutation/2,
                   idlists_duplicates_toplevel/3,
                   nonground_captures/2,
                   compress_doc_ids/4,
@@ -55,51 +57,73 @@ api_patch(System_DB, Auth, Patch, Before, After, Options) :-
     % deployments with a public database.
     assert_auth_action_scope(System_DB, Auth,
                              '@schema':'Action/instance_read_access', _),
+    check_patch_operations(Patch),
     simple_patch(Patch,Before,Result0,Options),
     % Wire ^^ tags are parse metadata for storage typing; the response is
     % plain JSON, so strip them before rendering (storage paths keep them).
     strip_wire_hints(Result0, After).
 
-patch_id(Patch, Id) :-
-    get_dict('@insert', Patch, Insert_Doc), !,
-    (   get_dict('@id', Insert_Doc, Id)
-    ->  true
-    ;   get_dict('@capture', Insert_Doc, Capture)
-    ->  atom_string(Id, Capture)
-    ;   throw(error(no_id_in_patch(Patch), _))
+%% patch_entry_id(+Entry, -Id) is semidet.
+%
+%  The document an entry names. Fails for an insert whose key generates the id.
+patch_entry_id(Entry, Id) :-
+    get_dict('@insert', Entry, Insert),
+    !,
+    do_or_die(is_dict(Insert),
+              error(invalid_patch_operation(Entry, "field @insert must be a document"), _)),
+    get_dict('@id', Insert, Id).
+patch_entry_id(Entry, Id) :-
+    get_dict('@delete', Entry, Delete),
+    !,
+    (   is_dict(Delete)
+    ->  do_or_die(get_dict('@id', Delete, Id),
+                  error(no_id_in_patch(Entry), _))
+    ;   (string(Delete) ; atom(Delete)),
+        Delete \== null
+    ->  Id = Delete
+    ;   throw(error(no_id_in_patch(Entry), _))
     ).
-patch_id(Patch, Id) :-
-    get_dict('@delete', Patch, Delete_Candidate), !,
-    (   is_dict(Delete_Candidate)
-    ->  do_or_die(get_dict('@id', Delete_Candidate, Id),
-                  error(no_id_in_patch(Patch), _))
-    ;   (string(Delete_Candidate) ; atom(Delete_Candidate))
-    ->  Delete_Candidate = Id
-    ;   throw(error(no_id_in_patch(Patch), _))
-    ).
-patch_id(Patch, Id) :-
-    do_or_die(
-        get_dict('@id', Patch, Id),
-        error(no_id_in_patch(Patch), _)
-    ).
+patch_entry_id(Entry, Id) :-
+    do_or_die(get_dict('@id', Entry, Id),
+              error(no_id_in_patch(Entry), _)).
 
-patch_id_pairs(Patch, Patch_And_Ids) :-
+patch_entries(Patch, Entries) :-
     (   is_list(Patch)
-    ->  findall(P-Id,
-                (
-                    member(P, Patch),
-                    patch_id(P, Id)
-                ),
-                Patch_And_Ids)
-    ;   patch_id(Patch, Id),
-        Patch_And_Ids = [Patch-Id]
+    ->  Entries = Patch
+    ;   Entries = [Patch]
+    ),
+    maplist(check_patch_entry, Entries).
+
+check_patch_entry(Entry) :-
+    do_or_die(is_dict(Entry),
+              error(invalid_patch_operation(Entry, "entry must be an object"), _)),
+    (   (   get_dict('@insert', Entry, _)
+        ;   get_dict('@delete', Entry, _)
+        )
+    ->  true
+    ;   check_patch_operations(Entry)
     ).
 
-map_apply_captures(Context,Options,Patch_And_Ids,Conflicts,Ids_List,Empty,Captures) :-
-    mapm({Context, Options}/[Patch-_,Conflict,Ids,C1,C2]>>(
-             apply_diff_ids_captures(Context, Patch, Conflict, Ids, Options, C1, C2)
+% Entries read the committed document, so a second entry for it would overwrite the first.
+check_one_entry_per_document(Context, Entries) :-
+    get_dict(prefixes, Context, Prefixes),
+    convlist({Prefixes}/[Entry,Expanded]>>(
+                 patch_entry_id(Entry, Id),
+                 atom_string(Id_Atom, Id),
+                 prefix_expand(Id_Atom, Prefixes, Expanded)
+             ),
+             Entries,
+             Ids),
+    die_if(has_duplicates(Ids, Duplicates),
+           error(same_ids_in_one_transaction(Duplicates), _)).
+
+map_apply_captures(Context,Options,Entries,Conflicts,Ids_List,Empty,Captures) :-
+    mapm({Context, Options}/[Entry,Conflict,Ids,C1,C2]>>(
+             call_catch_document_mutation(
+                 Entry,
+                 apply_diff_ids_captures(Context, Entry, Conflict, Ids, Options, C1, C2))
          ),
-         Patch_And_Ids,
+         Entries,
          Conflicts,
          Ids_List,
          Empty,
@@ -107,15 +131,25 @@ map_apply_captures(Context,Options,Patch_And_Ids,Conflicts,Ids_List,Empty,Captur
         ).
 
 api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info, Ids, Options) :-
+    api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info, no_data_version,
+                       _New_Data_Version, _Meta_Data, Ids, Options).
+
+api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info, Requested_Data_Version,
+                   New_Data_Version, Meta_Data, Ids, Options) :-
     resolve_descriptor_auth(write, System_DB, Auth, Path, instance, Branch_Descriptor),
     create_context(Branch_Descriptor, Commit_Info, Context),
+    query_default_collection(Context, Transaction),
+    transaction_data_version(Transaction, Actual_Data_Version),
+    compare_data_versions(Requested_Data_Version, Actual_Data_Version),
+    patch_entries(Patch, Entries),
+    check_one_entry_per_document(Context, Entries),
+    data_version_guarded_options(Branch_Descriptor, Requested_Data_Version, [], Transaction_Options),
     merge_options(Options, options{keep:json{'@id':true, '@type':true}}, Merged_Options),
     empty_assoc(Empty),
     with_transaction(
         Context,
         (
-            patch_id_pairs(Patch, Patch_Ids),
-            map_apply_captures(Context,Merged_Options,Patch_Ids,Conflicts,Ids_List,Empty,Captures),
+            map_apply_captures(Context,Merged_Options,Entries,Conflicts,Ids_List,Empty,Captures),
             !,
             die_if(nonground_captures(Captures, Nonground),
                    error(not_all_captures_found(Nonground), _)),
@@ -130,8 +164,10 @@ api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info, Ids, Options) :-
             die_if(Duplicates \= [], error(same_ids_in_one_transaction(Duplicates), _)),
             compress_doc_ids(true, Context, Raw_Ids, Ids)
         ),
-        _
-    ).
+        Meta_Data,
+        Transaction_Options
+    ),
+    meta_data_version(Transaction, Meta_Data, New_Data_Version).
 
 api_diff(System_DB, Auth, Before, After, Diff, Options) :-
     % Same existential read gate as api_patch/6.
@@ -745,7 +781,7 @@ resolve_squash_conflict(_Context, _After_Transaction, _Doc_Options, _Diff, null,
 resolve_squash_conflict(Context, After_Transaction, Doc_Options, Diff, Witness0, Resolution, Witness) :-
     % Documents map keys are expanded at normalize time, so the expanded
     % IRI carried by the diff is the lookup key directly.
-    patch_id(Diff, Doc_Id),
+    patch_entry_id(Diff, Doc_Id),
     resolution_winner(Resolution, Doc_Id, Winner),
     (   Winner = error
     ->  Witness = Witness0
@@ -2038,14 +2074,13 @@ test(patch_resource_match_final_state_empty_ids,
     api_patch_resource(SystemDB, Auth, Path, Patch, Commit_Info, _Ids,
                        [match_final_state(true)]).
 
-test(patch_resource_insert_no_id_error,
+test(patch_resource_insert_generates_id,
      [setup((setup_temp_store(State),
              random_string(X),
              string_concat("admin/",X, Path),
              create_db_with_test_schema("admin", X)
             )),
-      cleanup(teardown_temp_store(State)),
-      throws(error(no_id_in_patch(_), _))
+      cleanup(teardown_temp_store(State))
      ]) :-
     open_descriptor(system_descriptor{}, SystemDB),
     super_user_authority(Auth),
@@ -2053,7 +2088,11 @@ test(patch_resource_insert_no_id_error,
     Patch = [json{ '@op':'Insert',
                     '@insert':json{ '@type':"City",
                                     name:"NoID" }}],
-    api_patch_resource(SystemDB, Auth, Path, Patch, Commit_Info, _Ids, []).
+    api_patch_resource(SystemDB, Auth, Path, Patch, Commit_Info, [Id], []),
+    resolve_absolute_string_descriptor(Path, Desc),
+    open_descriptor(Desc, T),
+    get_document(T, Id, Doc),
+    get_dict(name, Doc, "NoID").
 
 test(patch_resource_insert_with_captures,
      [setup((setup_temp_store(State),

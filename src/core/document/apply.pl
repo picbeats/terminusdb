@@ -21,6 +21,7 @@
 :- use_module(core(document/json_rdf), [is_json_document_type/1]).
 :- use_module(core(document/normalize)).
 :- use_module(core(transaction/database)).
+:- use_module(core(query), [prefix_expand/3, query_default_collection/2]).
 
 % apply_diff(+Context, +Diff, Conflict ,Options)
 %
@@ -149,7 +150,7 @@ apply_replace_document(Context, JSON_In, JSON_Out, Captures_In, Ids, Captures_Ou
     ).
 
 
-apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Captures_Out) :-
+apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures, Captures) :-
     get_dict('@delete', Diff, Delete_Candidate),
     !,
     (   is_dict(Delete_Candidate)
@@ -159,23 +160,20 @@ apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Capt
     ->  Delete_Candidate = Delete_ID
     ;   throw(error(missing_field('@id', Delete_Candidate), _))
     ),
-    catch(
-        (   delete_document(Context, Delete_ID),
+    (   get_document(Context, Delete_ID, Current,
+                     options{compress_ids: true, unfold: true, keep_json_type: true})
+    ->  (   delete_expectation_holds(Context, Delete_Candidate, Current)
+        ->  delete_document(Context, Delete_ID),
+            get_dict(prefixes, Context, Prefixes),
+            atom_string(Delete_Atom, Delete_ID),
+            prefix_expand(Delete_Atom, Prefixes, Deleted_Id),
             Conflict = null,
-            Ids = [Delete_ID],
-            Captures_Out = Captures_In
-        ),
-        error(document_not_found(ID), _),
-        (   option(match_final_state(true), Options)
-        ->  Conflict = null,
-            Ids = [],
-            Captures_Out = Captures_In
-        ;   compressed_document_id(Context, ID, Id_Str),
-            Conflict = json{ '@op' : 'DeleteConflict',
-                             '@id_does_not_exists' : Id_Str },
-            Ids = [],
-            Captures_Out = Captures_In
+            Ids = [Deleted_Id]
+        ;   delete_edit_conflict(Context, Delete_ID, "theirs", Conflict),
+            Ids = []
         )
+    ;   missing_delete_conflict(Context, Delete_ID, Options, Conflict),
+        Ids = []
     ).
 apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Captures_Out) :-
     get_dict('@insert', Diff, Insert),
@@ -207,11 +205,12 @@ apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Capt
         get_dict('@id', Diff, ID),
         error(missing_field('@id', Diff), _)
     ),
+    get_document(Context, ID, JSON_In,
+                 options{compress_ids: true, unfold: true, keep_json_type: true}),
+    !,
     get_dict(prefixes, Context, Prefixes),
     normalize_diff(Prefixes, Diff, Normalized_Diff),
     resolve_refs_in_diff(Captures_In, Normalized_Diff, Resolved_Diff),
-    get_document(Context, ID, JSON_In,
-                 options{compress_ids: true, unfold: true, keep_json_type: true}),
     put_dict(options{prefixes:Prefixes}, Options, Options_With_Prefixes),
     simple_patch(Resolved_Diff,JSON_In,Result,Options_With_Prefixes),
     (   Result = success(JSON_Out)
@@ -223,6 +222,42 @@ apply_diff_ids_captures(Context, Diff, Conflict, Ids, Options, Captures_In, Capt
         compressed_document_id(Context, ID, ID_String),
         put_dict(_{ '@id' : ID_String }, Conflict_Prototype, Conflict)
     ).
+
+apply_diff_ids_captures(Context, Diff, Conflict, [], _Options, Captures, Captures) :-
+    get_dict('@id', Diff, ID),
+    delete_edit_conflict(Context, ID, "ours", Conflict).
+
+% The witness omits the stored document because write access does not imply read access.
+delete_edit_conflict(Context, ID, Deleted_By, Conflict) :-
+    compressed_document_id(Context, ID, ID_String),
+    Conflict = json{ '@op' : 'DeleteEditConflict',
+                     '@id' : ID_String,
+                     '@deleted_by' : Deleted_By }.
+
+delete_expectation_holds(Context, Expected, Current) :-
+    (   delete_names_only_the_document(Expected)
+    ->  true
+    ;   get_dict('@type', Current, Type),
+        is_json_document_type(Type)
+    ->  raw_json_content(Expected, Expected_Content),
+        raw_json_content(Current, Current_Content),
+        values_equal(Expected_Content, Current_Content)
+    ;   query_default_collection(Context, Transaction),
+        normalize_document(Transaction, Expected, Normalized),
+        same_document_content(Transaction, Normalized, Current)
+    ).
+
+delete_names_only_the_document(Expected) :-
+    \+ is_dict(Expected),
+    !.
+delete_names_only_the_document(Expected) :-
+    dict_keys(Expected, Keys),
+    subtract(Keys, ['@id', '@type'], []).
+
+raw_json_content(Document, Content) :-
+    dict_pairs(Document, Tag, Pairs),
+    exclude([Key-_]>>memberchk(Key, ['@id', '@type']), Pairs, Content_Pairs),
+    dict_pairs(Content, Tag, Content_Pairs).
 
 normalize_diff(Prefixes, Diff, Normalized),
 is_dict(Diff) =>
