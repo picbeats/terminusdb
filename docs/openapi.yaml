@@ -2904,7 +2904,9 @@ paths:
           on a List or Array returns 400. Request it from the diff endpoint with `patch_set`.
 
           **Collections**: an element of a Set of subdocuments can be patched by its `@id`
-          alone. List and Array operations are positional. A `SwapList` with an empty `@before`
+          alone. An element of a List or Array keeps its `Random` or `UuidV7` id when it moves,
+          so the number inside such an id is not its position. A `Lexical` or `Hash` element
+          receives a new id when its position or key changes. List and Array operations are positional. A `SwapList` with an empty `@before`
           has no old value to check, so repeating the request inserts the elements again; send
           the data version header to prevent this.
 

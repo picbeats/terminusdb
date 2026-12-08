@@ -20,6 +20,7 @@
 :- use_module(core(document/json)).
 :- use_module(core(document/json_rdf), [is_json_document_type/1]).
 :- use_module(core(document/normalize)).
+:- use_module(core(document/subdocument_ids)).
 :- use_module(core(transaction/database)).
 :- use_module(core(query), [prefix_expand/3, query_default_collection/2]).
 
@@ -139,14 +140,18 @@ apply_replace_document(Context, JSON_In, JSON_Out, Id) :-
         is_json_document_type(Type)
     ->  del_dict('@type', JSON_Out, _, JSON_Raw),
         replace_document(Context, JSON_Raw, false, true, Id)
-    ;   replace_document(Context, JSON_Out, Id)
+    ;   query_default_collection(Context, Transaction),
+        release_generated_ids(Transaction, JSON_In, JSON_Out, Released),
+        replace_document(Context, Released, Id)
     ).
 apply_replace_document(Context, JSON_In, JSON_Out, Captures_In, Ids, Captures_Out) :-
     (   get_dict('@type', JSON_In, Type),
         is_json_document_type(Type)
     ->  del_dict('@type', JSON_Out, _, JSON_Raw),
         replace_document(Context, JSON_Raw, false, true, Captures_In, Ids, _Dependencies, Captures_Out)
-    ;   replace_document(Context, JSON_Out, false, false, Captures_In, Ids, _Dependencies, Captures_Out)
+    ;   query_default_collection(Context, Transaction),
+        release_generated_ids(Transaction, JSON_In, JSON_Out, Released),
+        replace_document(Context, Released, false, false, Captures_In, Ids, _Dependencies, Captures_Out)
     ).
 
 

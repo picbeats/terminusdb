@@ -895,5 +895,96 @@ describe('patch', function () {
         expect(await quantities(id)).to.deep.equal({ A: 7, C: 3, D: 4 })
       })
     })
+
+    describe('moving subdocuments', function () {
+      // Documents that share a ValueHash node each add their own Random child to it.
+      const hasPlace = (type) => type !== 'MovedValueHash'
+      const element = (type, name) => ({ '@type': type, name, ...(hasPlace(type) && { place: { '@type': 'Geo', lat: 1 } }) })
+      const keys = {
+        MovedRandom: { '@type': 'Random' },
+        MovedUuid: { '@type': 'UuidV7' },
+        MovedLexical: { '@type': 'Lexical', '@fields': ['name'] },
+        MovedHash: { '@type': 'Hash', '@fields': ['name'] },
+        MovedValueHash: { '@type': 'ValueHash' },
+      }
+      const holder = (collection, type) => `${collection}Of${type}`
+      const names = (elements) => elements.map((e) => e.name)
+      const byName = (elements, name) => elements.find((e) => e.name === name)
+
+      before(async function () {
+        const schema = Object.entries(keys).map(([type, key]) => (
+          { '@type': 'Class', '@id': type, '@subdocument': [], '@key': key, name: 'xsd:string', place: { '@type': 'Optional', '@class': 'Geo' } }))
+        for (const type of Object.keys(keys)) {
+          for (const collection of ['List', 'Array', 'Set']) {
+            schema.push({ '@type': 'Class', '@id': holder(collection, type), elements: { '@type': collection, '@class': type } })
+          }
+        }
+        await document.insert(agent, { schema })
+      })
+
+      async function insertHolder (collection, type, elements) {
+        const id = `${holder(collection, type)}/${util.randomString()}`
+        const r = await document.insert(agent, { instance: { '@id': id, '@type': holder(collection, type), elements: elements.map((n) => element(type, n)) } })
+        return { id, version: r.header['terminusdb-data-version'], elements: (await read(id)).elements }
+      }
+
+      for (const type of Object.keys(keys)) {
+        for (const collection of ['List', 'Array']) {
+          it(`removes, inserts and moves ${type} elements of a ${collection}`, async function () {
+            const { id, elements } = await insertHolder(collection, type, ['a', 'b', 'c'])
+            expect((await send([{ '@id': id, elements: swapList([elements[0]], []) }], strict)).status).to.equal(200)
+            let stored = (await read(id)).elements
+            expect(names(stored)).to.deep.equal(['b', 'c'])
+            if (type === 'MovedRandom' || type === 'MovedUuid') {
+              expect(stored).to.deep.equal(elements.slice(1))
+            }
+
+            expect((await send([{ '@id': id, elements: swapList([], [element(type, 'x')]) }], strict)).status).to.equal(200)
+            stored = (await read(id)).elements
+            expect(names(stored)).to.deep.equal(['x', 'b', 'c'])
+
+            const moved = [stored[2], stored[0], stored[1]]
+            expect((await send([{ '@id': id, elements: swapList(stored, moved) }], strict)).status).to.equal(200)
+            stored = (await read(id)).elements
+            expect(names(stored)).to.deep.equal(['c', 'x', 'b'])
+            expect(new Set(stored.map((e) => e['@id'])).size).to.equal(3)
+            if (hasPlace(type)) expect(stored.map((e) => e.place.lat)).to.deep.equal([1, 1, 1])
+          })
+
+          it(`replays the diff of removed and added ${type} elements of a ${collection}`, async function () {
+            const { id, version } = await insertHolder(collection, type, ['a', 'b', 'c'])
+            const instance = (elements) => ({ '@id': id, '@type': holder(collection, type), elements: elements.map((n) => element(type, n)) })
+            const r = await document.replace(agent, { instance: instance(['b', 'c', 'd']) })
+            const diff = await agent.post(api.path.versionDiff(agent)).send({ before_data_version: version, after_data_version: r.header['terminusdb-data-version'] })
+            const copy = await insertHolder(collection, type, ['a', 'b', 'c'])
+            const guardedByContent = JSON.parse(JSON.stringify(diff.body[0], (key, value) => key === '@id' ? undefined : value))
+            const replay = await send([{ ...guardedByContent, '@id': copy.id }], strict)
+            expect(replay.status).to.equal(200)
+            expect(names((await read(copy.id)).elements)).to.deep.equal(['b', 'c', 'd'])
+          })
+        }
+
+        it(`edits ${type} members of a Set, including key fields`, async function () {
+          const { id, elements } = await insertHolder('Set', type, ['a', 'b'])
+          const a = byName(elements, 'a')
+          const r = await send([{ '@id': id, elements: [{ '@id': a['@id'], name: swap('a', 'z'), ...(hasPlace(type) && { place: { lat: swap(1, 2) } }) }] }], strict)
+          expect(r.status).to.equal(200)
+          const stored = (await read(id)).elements
+          expect(names(stored)).to.have.members(['z', 'b'])
+          if (hasPlace(type)) expect(byName(stored, 'z').place.lat).to.equal(2)
+          expect(byName(stored, 'b')).to.deep.equal(byName(elements, 'b'))
+        })
+      }
+
+      it('accepts a moved Random element in a full replacement and rejects a foreign one', async function () {
+        const { id, elements } = await insertHolder('List', 'MovedRandom', ['a', 'b'])
+        const other = await insertHolder('List', 'MovedRandom', ['c'])
+        const instance = (list) => ({ '@id': id, '@type': holder('List', 'MovedRandom'), elements: list })
+        await document.replace(agent, { instance: instance([elements[1], elements[0]]) })
+        expect((await read(id)).elements).to.deep.equal([elements[1], elements[0]])
+        const r = await document.replace(agent, { instance: instance([other.elements[0]]) }).unverified()
+        expect(r.status).to.equal(400)
+      })
+    })
   })
 })

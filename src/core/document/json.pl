@@ -720,7 +720,10 @@ json_idgen_base(Base, JSON, Context, Path, Id) :-
     (   get_dict('@id', JSON, Submitted_Id),
         ground(Submitted_Id)
     ->  path_component([type(Base)|Path], Context, [Path_Base]),
-        idgen_check_base(Submitted_Id, Path_Base, Context),
+        (   moved_element_id(Submitted_Id, Base, Path, Context)
+        ->  true
+        ;   idgen_check_base(Submitted_Id, Path_Base, Context)
+        ),
         Id = Submitted_Id
     ;   path_component([type(Base)|Path], Context, [Path_Base]),
         idgen_random(Path_Base, Id)
@@ -736,6 +739,36 @@ json_idgen_uuid_v7(_Base, JSON, Context, _Path, Id) :-
 json_idgen_uuid_v7(Base, _JSON, Context, Path, Id) :-
     path_component([type(Base)|Path], Context, [Path_Base]),
     idgen_uuid_v7(Path_Base, Id).
+
+%% moved_element_id(+Submitted_Id, +Base, +Path, +Context) is semidet.
+%
+%  Submitted_Id was generated at another position of the same List or Array.
+%  Its random part is unique, so the element keeps the id when it moves.
+moved_element_id(Submitted_Id, Base, Path, Context) :-
+    append(Indexes, Field_Path, Path),
+    Field_Path = [property(_)|_],
+    !,
+    Indexes \= [],
+    prefix_expand(Submitted_Id, Context, Submitted_Id_Ex),
+    path_component(Field_Path, Context, [Field_Base]),
+    prefix_expand(Field_Base, Context, Field_Base_Ex),
+    atom_concat(Field_Base_Ex, Element_Id, Submitted_Id_Ex),
+    split_string(Element_Id, "/", "", [""|Segments]),
+    length(Indexes, Dimensions),
+    length(Index_Strings, Dimensions),
+    append(Index_Strings, _, Segments),
+    maplist([Index_String,index(Index)]>>(
+                string_codes(Index_String, [Code|Codes]),
+                maplist([C]>>code_type(C, digit), [Code|Codes]),
+                number_codes(Index, [Code|Codes])
+            ),
+            Index_Strings,
+            Outer_First),
+    reverse(Outer_First, Original_Indexes),
+    append(Original_Indexes, Field_Path, Original_Path),
+    path_component([type(Base)|Original_Path], Context, [Original_Base]),
+    prefix_expand(Original_Base, Context, Original_Base_Ex),
+    atom_concat(Original_Base_Ex, _, Submitted_Id_Ex).
 
 idgen_check_base(Submitted_ID, Base, Context) :-
     prefix_expand(Submitted_ID, Context, Submitted_ID_Ex),
