@@ -8,12 +8,15 @@
 :- use_module(core(util)).
 :- use_module(core(util/tables)).
 :- use_module(patch).
+:- use_module(json, [document_set_field/3]).
 
 :- use_module(library(dicts)).
 :- use_module(library(lists)).
 :- use_module(library(plunit)).
 :- use_module(library(thread)).
 :- use_module(library(aggregate)).
+:- use_module(library(assoc)).
+:- use_module(library(ordsets)).
 
 :- use_module(library(apply)).
 :- use_module(library(yall)).
@@ -28,6 +31,7 @@
 %
 % keep(Dictionary)   a dictionary representing those fields which must be copied in the diff.
 % copy_value(Bool)   Do we want to include the value in a copy or leave it implicit
+% set_fields(in_schema(Transaction))   Describe unordered fields with PatchSet
 
 simple_diff(Before,After,Diff,Options) :-
     do_or_die(option(keep(Keep), Options),
@@ -124,6 +128,21 @@ simple_key_diff([Key|Keys],Before,After,Keep,[Key-Value|Rest],State,Cost,New_Cos
         error(explicitly_copied_key_has_changed(Key,Before,After),_)),
     simple_key_diff(Keys,Before,After,Keep,Rest,State,Cost,New_Cost,Options).
 simple_key_diff([Key|Keys],Before,After,Keep,New_Keys,State,Cost,New_Cost,Options) :-
+    option(set_fields(in_schema(Transaction)), Options),
+    document_set_field(Transaction, Before, Key),
+    set_field_members(Key, Before, Before_Members),
+    set_field_members(Key, After, After_Members),
+    !,
+    set_diff(Before_Members, After_Members, Diff, Options),
+    (   Diff = matches
+    ->  New_Keys = Rest,
+        Cost1 = Cost
+    ;   New_Keys = [Key-Diff|Rest],
+        patch_cost(Diff, Set_Cost),
+        Cost1 is Cost + Set_Cost
+    ),
+    simple_key_diff(Keys,Before,After,Keep,Rest,State,Cost1,New_Cost,Options).
+simple_key_diff([Key|Keys],Before,After,Keep,New_Keys,State,Cost,New_Cost,Options) :-
     % here we have to check the sub element diff
     get_dict(Key,Before,Sub_Before),
     get_dict(Key,After,Sub_After),
@@ -166,6 +185,60 @@ simple_key_diff([Key|Keys],Before,After,Keep,[Key-Sub_Diff|Rest],State,Cost,New_
     Cost1 is Cost + 1,
     Cost1 < Best_Cost,
     simple_key_diff(Keys,Before,After,Keep,Rest,State,Cost1,New_Cost,Options).
+
+set_field_members(Key, Document, Members) :-
+    (   get_dict(Key, Document, Value),
+        Value \== null
+    ->  is_list(Value),
+        Members = Value
+    ;   Members = []
+    ).
+
+set_diff(Before, After, Diff, Options) :-
+    maplist(set_member_by_identity, Before, Before_Pairs),
+    maplist(set_member_by_identity, After, After_Pairs),
+    list_to_ord_set(Before_Pairs, Before_Set),
+    list_to_ord_set(After_Pairs, After_Set),
+    list_to_assoc_first(Before_Set, Before_Assoc),
+    list_to_assoc_first(After_Set, After_Assoc),
+    set_members_missing_from(Before_Set, After_Assoc, Deletes),
+    set_members_missing_from(After_Set, Before_Assoc, Inserts),
+    convlist({After_Assoc,Options}/[id(Id)-Member,Patch]>>(
+                 get_assoc(id(Id), After_Assoc, Changed),
+                 set_member_diff(Id, Member, Changed, Patch, Options)
+             ),
+             Before_Set,
+             Patches),
+    exclude([_-[]]>>true, ['@patch'-Patches, '@delete'-Deletes, '@insert'-Inserts], Fields),
+    (   Fields = []
+    ->  Diff = matches
+    ;   dict_create(Diff, json, ['@op'-"PatchSet"|Fields])
+    ).
+
+set_member_by_identity(Member, id(Id)-Member) :-
+    is_dict(Member),
+    get_dict('@id', Member, Member_Id),
+    !,
+    atom_string(Member_Id, Id).
+set_member_by_identity(Member, value(Value)-Member) :-
+    string_normalise(Member, Value).
+
+list_to_assoc_first(Pairs, Assoc) :-
+    empty_assoc(Empty),
+    foldl([Key-Value,In,Out]>>(   get_assoc(Key, In, _)
+                              ->  Out = In
+                              ;   put_assoc(Key, In, Value, Out)
+                              ),
+          Pairs, Empty, Assoc).
+
+set_members_missing_from(Pairs, Assoc, Members) :-
+    convlist({Assoc}/[Key-Member,Member]>>(\+ get_assoc(Key, Assoc, _)), Pairs, Members).
+
+set_member_diff(Id, Before, After, Patch, Options) :-
+    merge_options(_{subdocument:true}, Options, Member_Options),
+    simple_diff(Before, After, json{}, _Cost, Diff, Member_Options),
+    dict_keys(Diff, [_|_]),
+    put_dict('@id', Diff, Id, Patch).
 
 split(Index,List,Left,Right) :-
     length(Left, Index),
@@ -454,6 +527,9 @@ patch_cost_op('PatchList',Patch,Cost) :-
     patch_cost(Rest,Rest_Cost),
     Cost is Rest_Cost + List_Cost + 2.
 patch_cost_op('KeepList',_Patch,1).
+patch_cost_op('PatchSet',Patch,Cost) :-
+    json_size(Patch,Size),
+    Cost is Size + 1.
 patch_cost_op('CopyTable',Patch,Cost) :-
     get_dict('@bottom_left', Patch, BL_Patch),
     get_dict('@top_right', Patch, TR_Patch),

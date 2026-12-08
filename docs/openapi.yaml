@@ -2790,6 +2790,10 @@ paths:
                 "keep":
                   type: object
                   example: { "@id" : true, "_id" : true }
+                "patch_set":
+                  type: boolean
+                  default: false
+                  description: "Describe changes to Set and Cardinality fields with `PatchSet`. Needs a data version, because the schema decides which fields are unordered."
       responses:
         200:
           description: "Successful Diff"
@@ -2872,8 +2876,43 @@ paths:
           - **Delete**: `{"@op":"Delete","@delete":{"@id":"..."}}` or `{"@op":"Delete","@delete":"Document/ID"}`
 
           Insert and Delete operations use the same format as the diff endpoint output,
-          enabling a diff→filter→patch workflow. Insert requires either `@id` or `@capture`
-          to be present in the `@insert` document.
+          enabling a diff→filter→patch workflow. An `@insert` document may omit `@id` when
+          its key generates the id.
+
+          The whole patch is one transaction and at most one commit. Any conflict returns 409
+          and commits nothing. A patch may hold one entry per document; a second entry for the
+          same document returns 400.
+
+          **Optimistic locking**:
+          - `SwapValue` compares `@before` with the stored value; `null` means absent.
+          - A plain value such as `"status": "open"` is a guard: it must equal the stored value and changes nothing.
+          - `ForceValue` sets a field without a check.
+          - A `@delete` document with properties must match the stored document. Set order and the ids of `Random`-keyed subdocuments are ignored. A `@delete` that holds only `@id`, or `@id` and `@type`, is unconditional.
+          - The `TerminusDB-Data-Version` request header rejects the patch with 400 when the branch has moved.
+
+          **PatchSet** changes members of a Set or Cardinality field independently of their order:
+          ```json
+          {"@id": "Order/1", "lines": {"@op": "PatchSet",
+            "@patch": [{"@id": "Order/1/lines/Line/A", "qty": {"@op": "SwapValue", "@before": 1, "@after": 2}}],
+            "@delete": [{"@type": "Line", "sku": "B", "qty": 5}],
+            "@insert": [{"@type": "Line", "sku": "C", "qty": 3}]}}
+          ```
+          Each of the three lists is optional. A `@delete` member is a value, a subdocument that
+          must match the stored one, or an `@id` that deletes without a content check. Deleting
+          an absent member or inserting a present one is a conflict, unless `match_final_state`
+          is true. A subdocument that `@delete` describes without its `@id` must always be present. `PatchSet`
+          on a List or Array returns 400. Request it from the diff endpoint with `patch_set`.
+
+          **Collections**: an element of a Set of subdocuments can be patched by its `@id`
+          alone. An element of a List or Array keeps its `Random` or `UuidV7` id when it moves,
+          so the number inside such an id is not its position. A `Lexical` or `Hash` element
+          receives a new id when its position or key changes. List and Array operations are positional. A `SwapList` with an empty `@before`
+          has no old value to check, so repeating the request inserts the elements again; send
+          the data version header to prevent this.
+
+          With `match_final_state` (the default) a `SwapValue` also succeeds when the stored
+          value already equals `@after`, so two clients that write the same value both succeed.
+          Send `false` when only one of them may win.
 
           **Captures**: Insert operations support `@capture` and `@ref` for cross-referencing
           documents within a single patch transaction. A document with `@capture:"name"` can
@@ -2972,6 +3011,8 @@ paths:
                 items: 
                   type: string
                 example: ["Obj/id1", "Obj/id2"]
+        400:
+          description: "Invalid operation, repeated document, or data version mismatch"
         401:
           $ref: '#/components/responses/IncorrectAuthenticationError'
         403:
@@ -2984,7 +3025,7 @@ paths:
             application/json:
               schema:
                 type: object
-                example: { "@type" : "api:PatchError", "api:status" : "api:conflict", "api:witnesses" : [{"@op" : "InsertConflict", "@id_already_exists" : "Person/Jane"}]}
+                example: { "@type" : "api:PatchResponse", "api:status" : "api:conflict", "api:error" : { "@type" : "api:PatchConflict", "api:conflicts" : [{"@op" : "InsertConflict", "@id_already_exists" : "Person/Jane"}]}}
   /apply/{path}:
     parameters:
       - $ref: '#/components/parameters/branch_path'

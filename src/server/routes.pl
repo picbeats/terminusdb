@@ -2966,11 +2966,19 @@ patch_handler(post, Path, Request, System_DB, Auth) :-
                                      author: Author,
                                      message: Message },
             maybe_inject_auth_user(Auth, Patch_Commit_Info0, Patch_Commit_Info),
+            read_data_version_header(Request, Requested_Data_Version),
             api_patch_resource(System_DB, Auth, Path, Patch,
                                Patch_Commit_Info,
+                               Requested_Data_Version,
+                               New_Data_Version,
+                               Meta_Data,
                                Ids,
                                [match_final_state(Matches)]),
-            cors_reply_json(Request, Ids)
+            transaction_retry_count_from_meta_data(Meta_Data, Transaction_Retry_Count),
+            write_cors_headers(Request),
+            write_data_version_header(New_Data_Version),
+            write_transaction_retry_count_header(Transaction_Retry_Count),
+            reply_json(Ids, [width(0)])
         )
     ).
 

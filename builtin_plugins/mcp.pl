@@ -45,7 +45,7 @@
                api_generate_document_ids_by_type/5,
                api_get_documents_by_query/6]).
 :- use_module(core(api/api_jsonschema)).
-:- use_module(core(api/api_patch), [api_patch_resource/7,
+:- use_module(core(api/api_patch), [api_patch_resource/10,
                                    api_merge_squash_commit/7]).
 :- use_module(core(api/api_log), [api_log/5]).
 :- use_module(core(api/api_reset), [api_reset/4]).
@@ -484,7 +484,7 @@ register_builtin_tools :-
     }, mcp:admin_tool),
     register_tool(write, _{
         name: "write",
-        description: "Change data or schema — one commit contract. Actions: `insert`/`update` (a document or list in `documents`; `graph_type`:\"instance\"|\"schema\" — schema writes auto-inject embedding metadata so classes become vector-searchable; opt out with `indexing`:false or override with `indexing`:{\"query\",\"template\"}), `delete` (`id`|`ids`|`type`|`nuke` selectors), `patch` (a list of diff ops in `patch` — e.g. `[{\"@id\":\"Person/x\",\"name\":{\"@op\":\"SwapValue\",\"@before\":\"a\",\"@after\":\"b\"}}]` or `[{\"@op\":\"Insert\",\"@insert\":{…}}]`; SwapValue's `@before` must equal the stored value exactly — `{\"@op\":\"ForceValue\",\"@after\":\"b\"}` sets the field with no `@before` check), `woql` (a write-capable WOQL JSON AST in `query` — for InsertDocument the document goes in `{\"@type\":\"Value\",\"dictionary\":{\"@type\":\"DictionaryTemplate\",\"data\":[{\"@type\":\"FieldValuePair\",\"field\":\"name\",\"value\":{\"@type\":\"Value\",\"data\":\"x\"}}…]}}`; see admin action `docs` for the full shape), `graphql` (a GraphQL mutation string in `query` — `json:` takes a JSON string or a `JSON` variable; the mutation's own `_commitInfo(author,message)` field also lands in history). Every action requires `commit_info`:{\"author\",\"message\"}. Optional `expected_data_version` (\"branch:<commit>\") guards against drift — on conflict, re-read, re-check, rewrite at the new head. Dry-run any of these first with query action `check`. Returns the new data_version and the documents the commit changed — for `woql`, `ids` is the parent→head document diff, so generated ids and raw triple writes are covered too.",
+        description: "Change data or schema — one commit contract. Actions: `insert`/`update` (a document or list in `documents`; `graph_type`:\"instance\"|\"schema\" — schema writes auto-inject embedding metadata so classes become vector-searchable; opt out with `indexing`:false or override with `indexing`:{\"query\",\"template\"}), `delete` (`id`|`ids`|`type`|`nuke` selectors), `patch` (a list of diff ops in `patch` — e.g. `[{\"@id\":\"Person/x\",\"name\":{\"@op\":\"SwapValue\",\"@before\":\"a\",\"@after\":\"b\"}}]` or `[{\"@op\":\"Insert\",\"@insert\":{…}}]`; SwapValue's `@before` must equal the stored value exactly — `{\"@op\":\"ForceValue\",\"@after\":\"b\"}` sets the field with no `@before` check; `{\"@op\":\"PatchSet\",\"@delete\":[\"a\"],\"@insert\":[\"b\"]}` changes members of a Set field), `woql` (a write-capable WOQL JSON AST in `query` — for InsertDocument the document goes in `{\"@type\":\"Value\",\"dictionary\":{\"@type\":\"DictionaryTemplate\",\"data\":[{\"@type\":\"FieldValuePair\",\"field\":\"name\",\"value\":{\"@type\":\"Value\",\"data\":\"x\"}}…]}}`; see admin action `docs` for the full shape), `graphql` (a GraphQL mutation string in `query` — `json:` takes a JSON string or a `JSON` variable; the mutation's own `_commitInfo(author,message)` field also lands in history). Every action requires `commit_info`:{\"author\",\"message\"}. Optional `expected_data_version` (\"branch:<commit>\") guards against drift — on conflict, re-read, re-check, rewrite at the new head. Dry-run any of these first with query action `check`. Returns the new data_version and the documents the commit changed — for `woql`, `ids` is the parent→head document diff, so generated ids and raw triple writes are covered too.",
         inputSchema: _{
             type:"object",
             properties:_{
@@ -1636,11 +1636,12 @@ write_action(Auth, System_DB, "delete", Path, Graph_Type, Requested,
     Result = _{'_text':"delete committed",
                data_version:Data_Version,
                ids:Ids}.
-write_action(Auth, System_DB, "patch", Path, _Graph_Type, _Requested,
+write_action(Auth, System_DB, "patch", Path, _Graph_Type, Requested,
              _Author, _Message, Commit_Info, Args, Result) :-
     !,
     required_arg(Args, patch, Patch, write),
     api_patch:api_patch_resource(System_DB, Auth, Path, Patch, Commit_Info,
+                                 Requested, _New_Data_Version, _Meta_Data,
                                  Ids0, []),
     mcp_read_transaction(Auth, System_DB, Path, instance, _{},
                          Transaction, Data_Version),

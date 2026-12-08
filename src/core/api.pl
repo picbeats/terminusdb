@@ -175,6 +175,7 @@
               api_apply_squash_commit/7,
               api_check_apply_squash_commit/8,
               api_patch_resource/7,
+              api_patch_resource/10,
 
               % api_log.pl
               api_log/5,
